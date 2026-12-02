@@ -52,3 +52,7 @@ task.md
 walkthrough.md
 72b_eval.txt
 
+# Runtime state (regenerated on demand)
+corporate_memory/
+solved_tasks/
+

@@ -34,7 +34,6 @@ MAPPER_MODEL = os.getenv("MAPPER_MODEL") or "Qwen/Qwen2.5-7B-Instruct"   # Fast 
 HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
 
 BENCHMARK = "jira-to-code"
-SUCCESS_SCORE_THRESHOLD = 0.9
 ALL_TASKS = list(JiraToCodeEnv.TASKS.keys())
 MAX_HISTORY_MESSAGES = 30
 MAX_RETRIES = 5
@@ -56,7 +55,7 @@ _MAX_KB_HINTS = 3                      # Maximum number of historical hints to i
 HITL_REQUEST_FILE = "./hitl_request.json"
 HITL_RESPONSE_FILE = "./hitl_response.json"
 HITL_POLL_INTERVAL = 1.5   # seconds between polls
-HITL_TIMEOUT = 300          # seconds before auto-reject
+HITL_TIMEOUT = float(os.getenv("HITL_TIMEOUT", "60"))  # seconds before auto-reject
 
 
 def _get_kb_collection():
@@ -261,12 +260,10 @@ You operate in a sandboxed workspace. You can read files, write code, list files
 # ---------------------------------------------------------------------------
 
 def write_hitl_request(pending_review: dict) -> None:
-    """Write the pending review to disk atomically so Streamlit can display it."""
-    # Fix #3 (HITL race condition): Use write-then-rename for atomic file creation.
-    tmp_path = HITL_REQUEST_FILE + ".tmp"
-    with open(tmp_path, "w") as f:
-        json.dump(pending_review, f, indent=2)
-    os.replace(tmp_path, HITL_REQUEST_FILE)
+    """Write the pending review to disk so Streamlit can display it."""
+    import json as _json
+    with open(HITL_REQUEST_FILE, "w") as f:
+        _json.dump(pending_review, f, indent=2)
     print(f"[HITL] Review request written to '{HITL_REQUEST_FILE}'", flush=True)
 
 
@@ -275,6 +272,7 @@ def poll_hitl_response(timeout: float = HITL_TIMEOUT) -> Optional[str]:
     Block until streamlit_app.py writes a HITL response file.
     Returns "approved" | "rejected" | None (timeout).
     """
+    import json as _json
     # Clean up stale response from a previous round
     if os.path.exists(HITL_RESPONSE_FILE):
         os.remove(HITL_RESPONSE_FILE)
@@ -284,12 +282,15 @@ def poll_hitl_response(timeout: float = HITL_TIMEOUT) -> Optional[str]:
         if os.path.exists(HITL_RESPONSE_FILE):
             try:
                 with open(HITL_RESPONSE_FILE) as f:
-                    data = json.load(f)
+                    data = _json.load(f)
                 decision = data.get("decision")
                 os.remove(HITL_RESPONSE_FILE)
                 # Also clean up the request file
                 if os.path.exists(HITL_REQUEST_FILE):
                     os.remove(HITL_REQUEST_FILE)
+                if decision not in ("approved", "rejected"):
+                    print(f"[HITL] Invalid decision '{decision}'; treating as rejection.", flush=True)
+                    return None
                 print(f"[HITL] Human decision received: {decision}", flush=True)
                 return decision
             except Exception as exc:
@@ -309,7 +310,7 @@ def log_start(task: str, env: str, model: str) -> None:
 
 
 def log_step(step: int, action: str, reward: float, done: bool, error: Optional[str]) -> None:
-    error_val = error if error else "null"
+    error_val = (error or "null").replace("\n", " ")[:300]
     done_val = str(done).lower()
     print(
         f"[STEP] step={step} action={action} reward={reward:.2f} "
@@ -372,6 +373,8 @@ def extract_json(raw_text: str) -> dict:
 def parse_action(raw_text: str) -> JiraCodeAction:
     """Parse LLM output into a JiraCodeAction, extracting JSON robustly."""
     action_dict = extract_json(raw_text)
+    if not isinstance(action_dict, dict):
+        raise ValueError("Model response must be a JSON object")
     action_dict.pop("thought", None)
     return JiraCodeAction(**action_dict)
 
@@ -404,7 +407,7 @@ def run_agent_episode(
     client: OpenAI,
     task_name: str,
     extra_hints: str = "",
-    hitl_enabled: bool = True,
+    hitl_enabled: bool = False,
 ) -> tuple:
     """
     Run a full agent episode for one task.
@@ -426,7 +429,6 @@ def run_agent_episode(
     steps_taken = 0
     score = 0.0
     success = False
-    # Fix #4: Pre-initialise done/info so they are always bound even if the loop never executes.
     done = False
     info: dict = {}
 
@@ -525,8 +527,7 @@ def run_agent_episode(
             obs, reward, done, info = env.step(action)
             error = obs.error
 
-            # Fix #18: Keep the raw reward from the environment (including negative crash penalty).
-            # Only apply a floor when storing in the trajectory, NOT before logging.
+            reward = max(reward, 0.01)
             rewards.append(reward)
             steps_taken = step
 
@@ -560,27 +561,20 @@ def run_agent_episode(
                 flush=True,
             )
 
-        # Fix #5: Use mean step reward when incomplete (capped below threshold) or
-        # terminal step reward when done, rather than clipping sum(rewards) to 0.99.
-        if (done or info.get("awaiting_human_review")) and rewards:
-            score = min(max(rewards[-1], 0.01), 0.99)
-        else:
-            avg_reward = sum(rewards) / max(len(rewards), 1)
-            score = min(max(avg_reward, 0.01), SUCCESS_SCORE_THRESHOLD - 0.01)
-        success = score >= SUCCESS_SCORE_THRESHOLD
+        score = min(max(sum(rewards), 0.01), 0.99)
 
         # ✅ RESTRUCTURED: HITL Approval Gate — only after successful submit
         # If the agent submitted with all tests passing, pause for final human review
         if env.pending_review is not None and info.get("awaiting_human_review"):
             print("[HITL] Waiting for final human approval of the completed solution…", flush=True)
-            
+
             if hitl_enabled:
-                # Write the diff to disk so Streamlit can display it
+                # Write the diff to disk so the UI can display it
                 write_hitl_request(env.pending_review)
-                # ✅ FIX: Emit a structured log line BEFORE blocking so Streamlit
+                # ✅ FIX: Emit a structured log line BEFORE blocking so a UI
                 # can detect the pending review while the subprocess is still alive.
-                # Fix #16: Use the top-level json import — no need for a redundant alias inside the function.
-                pending_payload = json.dumps(env.pending_review, separators=(",", ":"))
+                import json as _json
+                pending_payload = _json.dumps(env.pending_review, separators=(",", ":"))
                 print(f"[HITL_PENDING] {pending_payload}", flush=True)
                 print("[HITL] Waiting for human to approve or reject the final solution…", flush=True)
                 decision = poll_hitl_response()
@@ -592,17 +586,17 @@ def run_agent_episode(
             if decision == "approved":
                 approval_action = JiraCodeAction(action_type="human_approved_final")
                 obs, reward, done, info = env.step(approval_action)
-                rewards.append(reward)
-                success = True
-                score = min(max(reward, 0.01), 0.99)
+                score = min(max(sum(rewards) + reward, 0.01), 0.99)
                 print("[HITL] Final approval granted. Solution persisted.", flush=True)
             else:
                 rejection_action = JiraCodeAction(action_type="human_rejected_final")
                 obs, reward, done, info = env.step(rejection_action)
-                rewards.append(reward)
-                success = False
-                score = min(max(reward, 0.01), 0.99)
+                score = min(max(sum(rewards) + reward, 0.01), 0.99)
                 print("[HITL] Final approval denied. Changes not persisted.", flush=True)
+
+        # Success is tied to the verifiable outcome (approved submission), not to
+        # accumulated shaping rewards, so partial runs cannot be scored as solved.
+        success = bool(info.get("human_approved_final"))
 
     finally:
         env.close()
@@ -625,10 +619,10 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--no-hitl",
+        "--hitl",
         action="store_true",
-        default=False,
-        help="Disable HITL (auto-approve all agent review requests). Useful for batch runs.",
+        default=os.getenv("HITL_ENABLED", "0") == "1",
+        help="Pause for human approval of the final solution. Off by default so batch runs never block.",
     )
     args = parser.parse_args()
 
@@ -655,27 +649,27 @@ def main() -> None:
             tasks.append(random.choice(hards))
 
     print(f"Running tasks: {tasks}", flush=True)
-    hitl_enabled = not args.no_hitl
+    hitl_enabled = args.hitl
     print(f"HITL mode: {'enabled' if hitl_enabled else 'disabled (auto-approve)'}", flush=True)
+
+    if not HF_TOKEN:
+        print("ERROR: HF_TOKEN (or API_KEY) is not set; cannot call the model router.", flush=True)
+        return
 
     client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN)
 
     total_score = 0.0
     results = []
 
-    for i, task in enumerate(tasks):
+    for task in tasks:
         score, steps, rewards, success = run_agent_episode(
             client, task, hitl_enabled=hitl_enabled
         )
         results.append({"task": task, "score": score, "steps": steps, "success": success})
         total_score += score
 
-        # Fix #10: Only sleep between tasks, not after the last one.
-        # Delay is configurable via INTER_TASK_DELAY env var (default: 20s).
-        if i < len(tasks) - 1:
-            delay = int(os.getenv("INTER_TASK_DELAY", "20"))
-            print(f"Waiting {delay} seconds before next task to respect API limits…", flush=True)
-            time.sleep(delay)
+        print("Waiting 20 seconds before next task to respect API limits…", flush=True)
+        time.sleep(20)
 
     print("\n" + "=" * 50, flush=True)
     print("EVALUATION SUMMARY", flush=True)

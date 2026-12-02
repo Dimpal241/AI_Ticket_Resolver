@@ -1,8 +1,6 @@
 # server/env.py
 import os
 import re
-import json
-import difflib
 import shutil
 import tempfile
 import subprocess
@@ -213,6 +211,21 @@ class JiraToCodeEnv(Environment):
 
     STEP_PENALTY = -0.01
     GRACE_STEPS = 3
+    SOLVED_DIR = Path("./solved_tasks")
+
+    @staticmethod
+    def _is_test_file(rel_path: str) -> bool:
+        """Test files are read-only: agents must fix source code, not assertions."""
+        path = Path(rel_path)
+        name = path.name.lower()
+        parent_dirs = [part.lower() for part in path.parts[:-1]]
+        return (
+            name == "conftest.py"
+            or name.startswith("test_")
+            or name.endswith("_test.py")
+            or "tests" in parent_dirs
+            or "test" in parent_dirs
+        )
 
     def __init__(self):
         super().__init__()
@@ -274,12 +287,8 @@ class JiraToCodeEnv(Environment):
             )
             return (resp.choices[0].message.content or "").strip()
         except Exception as exc:
-            # Fix #8: Sanitize exception message — never log raw exc which may contain API keys in HTTP headers.
-            safe_msg = str(exc)
-            if _KB_LLM_KEY and _KB_LLM_KEY != "dummy" and _KB_LLM_KEY in safe_msg:
-                safe_msg = safe_msg.replace(_KB_LLM_KEY, "***")
-            print(f"[KB] Summary generation failed: {safe_msg}", flush=True)
-            return f"Summary generation failed (see logs)"
+            print(f"[KB] Summary generation failed: {exc}", flush=True)
+            return f"Summary generation failed: {exc}"
 
     def _capture_knowledge(self, ticket: str, code: str) -> None:
         """
@@ -297,11 +306,10 @@ class JiraToCodeEnv(Environment):
 
         try:
             doc_id = f"solution_{self.task_level}"
-            # Fix #12: Robust ticket ID extraction — use [\w-]+ to handle dashes (e.g. TICKET-H3).
-            # Falls back gracefully to task_level if the ticket format doesn't match.
+            # ✅ CHANGE 5: Teacher LLM generates summary before vectorizing
             summary = self._generate_kb_summary(ticket, code)
 
-            ticket_id_match = re.search(r'TICKET-[\w-]+', ticket)
+            ticket_id_match = re.search(r'TICKET-[\w]+', ticket)
             ticket_id = ticket_id_match.group(0) if ticket_id_match else self.task_level
 
             collection.upsert(
@@ -354,6 +362,7 @@ class JiraToCodeEnv(Environment):
 
     def _compute_diff(self, original: str, proposed: str, file_path: str) -> str:
         """Compute a unified diff between original and proposed content."""
+        import difflib
         original_lines = original.splitlines(keepends=True)
         proposed_lines = proposed.splitlines(keepends=True)
         diff = difflib.unified_diff(
@@ -433,6 +442,11 @@ class JiraToCodeEnv(Environment):
                     elif action.action_type == "write_file":
                         if action.content is None:
                             error = "content must be provided for write_file action."
+                        elif self._is_test_file(action.file_path):
+                            error = (
+                                "Access denied: test files are read-only. "
+                                "Fix the source code instead of modifying tests."
+                            )
                         else:
                             target_path.parent.mkdir(parents=True, exist_ok=True)
                             target_path.write_text(action.content)
@@ -444,12 +458,10 @@ class JiraToCodeEnv(Environment):
             # ✅ RESTRUCTURED: HITL approval is now POST-SUBMIT ONLY (removed mid-episode request_human_review)
 
             elif action.action_type == "run_tests":
-                # Fix #19: Add a configurable timeout to pytest to prevent hanging episodes.
                 result = subprocess.run(
                     [sys.executable, "-m", "pytest", "-v"],
                     cwd=self.workspace_dir,
-                    capture_output=True, text=True,
-                    timeout=int(os.getenv("PYTEST_TIMEOUT", "60")),
+                    capture_output=True, text=True, timeout=30,
                 )
                 test_output = result.stdout + "\n" + result.stderr
                 passed, total = self._parse_pytest_results(test_output)
@@ -462,12 +474,10 @@ class JiraToCodeEnv(Environment):
                     reward = -0.1
 
             elif action.action_type == "submit":
-                # Fix #19: Same configurable timeout for the submit test run.
                 result = subprocess.run(
                     [sys.executable, "-m", "pytest", "-v"],
                     cwd=self.workspace_dir,
-                    capture_output=True, text=True,
-                    timeout=int(os.getenv("PYTEST_TIMEOUT", "60")),
+                    capture_output=True, text=True, timeout=30,
                 )
                 test_output = result.stdout + "\n" + result.stderr
                 passed, total = self._parse_pytest_results(test_output)
@@ -475,9 +485,10 @@ class JiraToCodeEnv(Environment):
                 if result.returncode == 0:
                     # ✅ RESTRUCTURED: All tests passed — pause for final HITL approval
                     # Emit before/after summary for every file the agent changed
+                    import json as _json
                     for file_path, fixed_content in self.fixed_files.items():
                         original_content = self.original_files.get(file_path, "")
-                        summary_payload = json.dumps({
+                        summary_payload = _json.dumps({
                             "file_path": file_path,
                             "original": original_content,
                             "fixed": fixed_content,
@@ -487,8 +498,17 @@ class JiraToCodeEnv(Environment):
                         }, separators=(",", ":"))
                         print(f"[FIX_SUMMARY] {summary_payload}", flush=True)
 
-                    # Create pending review for HITL approval
-                    if self.fixed_files:
+                    if not self.fixed_files:
+                        # Submitting the untouched fixture must not count as a solve.
+                        done = True
+                        reward = 0.5
+                        info["no_changes"] = True
+                        print(
+                            "[HITL] Tests pass but no source files were changed; "
+                            "submission rejected.",
+                            flush=True,
+                        )
+                    else:
                         # Build a combined diff of all changes
                         combined_diff_parts = []
                         for file_path, fixed_content in self.fixed_files.items():
@@ -496,23 +516,21 @@ class JiraToCodeEnv(Environment):
                             diff_text = self._compute_diff(original_content, fixed_content, file_path)
                             combined_diff_parts.append(diff_text)
                         combined_diff = "\n".join(combined_diff_parts)
-                    else:
-                        combined_diff = "(no changes detected)"
 
-                    self.pending_review = {
-                        "test_results": {"passed": passed, "total": total},
-                        "diff": combined_diff,
-                        "fixed_files": dict(self.fixed_files),
-                        "test_output": test_output,
-                    }
-                    reward = 0.9
-                    info["awaiting_human_review"] = True
-                    done = False
-                    print(
-                        f"[HITL] All tests passed ({passed}/{total}). "
-                        f"Pausing for final human approval before persisting changes.",
-                        flush=True,
-                    )
+                        self.pending_review = {
+                            "test_results": {"passed": passed, "total": total},
+                            "diff": combined_diff,
+                            "fixed_files": dict(self.fixed_files),
+                            "test_output": test_output,
+                        }
+                        reward = 0.9
+                        info["awaiting_human_review"] = True
+                        done = False
+                        print(
+                            f"[HITL] All tests passed ({passed}/{total}). "
+                            f"Pausing for final human approval before persisting changes.",
+                            flush=True,
+                        )
                 else:
                     # Tests failed — end episode immediately without HITL
                     done = True
@@ -528,36 +546,30 @@ class JiraToCodeEnv(Environment):
                 if self.pending_review is None:
                     error = "No pending review to approve."
                 else:
-                    # Write all approved files back to the SOURCE task directory
+                    # Persist approved fixes to a gitignored output directory instead of
+                    # mutating the benchmark's task fixtures.
                     fixed_files_to_persist = self.pending_review.get("fixed_files", {})
+                    solved_root = (self.SOLVED_DIR / self.task_level).resolve()
+                    solved_root.mkdir(parents=True, exist_ok=True)
                     for file_path, approved_content in fixed_files_to_persist.items():
-                        if self.task_source_dir:
-                            source_target = (self.task_source_dir / file_path).resolve()
-                            try:
-                                source_target.relative_to(self.task_source_dir)
-                                source_target.parent.mkdir(parents=True, exist_ok=True)
-                                source_target.write_text(approved_content)
-                                print(
-                                    f"[HITL] Fix approved and saved: '{source_target}'",
-                                    flush=True,
-                                )
-                            except ValueError:
-                                print(
-                                    f"[HITL] Warning: could not resolve source path for '{file_path}'",
-                                    flush=True,
-                                )
+                        target = (solved_root / file_path).resolve()
+                        if not target.is_relative_to(solved_root) or self._is_test_file(file_path):
+                            print(
+                                f"[HITL] Warning: skipped unsafe path '{file_path}'",
+                                flush=True,
+                            )
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(approved_content, encoding="utf-8")
+                        print(
+                            f"[HITL] Fix approved and saved: '{target}'",
+                            flush=True,
+                        )
 
                     # ✅ CHANGE 5: Capture knowledge now that human has approved
-                    submitted_code = action.content or ""
-                    if not submitted_code and self.workspace_dir:
-                        for py_file in Path(self.workspace_dir).rglob("*.py"):
-                            rel = str(py_file.relative_to(self.workspace_dir))
-                            if "test_" not in rel and not rel.startswith("__"):
-                                try:
-                                    submitted_code = py_file.read_text()
-                                    break
-                                except Exception:
-                                    pass
+                    submitted_code = action.content or "\n\n".join(
+                        fixed_files_to_persist.values()
+                    )
                     self._capture_knowledge(self.jira_ticket, submitted_code)
 
                     self.pending_review = None
